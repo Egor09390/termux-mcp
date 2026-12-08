@@ -30,6 +30,13 @@ import com.termux.R;
 import com.termux.app.api.file.FileReceiverActivity;
 import com.termux.app.terminal.TermuxActivityRootView;
 import com.termux.app.terminal.TermuxTerminalSessionActivityClient;
+import com.termux.app.mcp.TermuxMcpManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.TextView;
+import android.widget.Toast;
 import com.termux.app.terminal.io.TermuxTerminalExtraKeys;
 import com.termux.shared.activities.ReportActivity;
 import com.termux.shared.activity.ActivityUtils;
@@ -249,6 +256,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         setNewSessionButtonView();
 
+        setMcpPanelView();
+
         setToggleKeyboardView();
 
         registerForContextMenu(mTerminalView);
@@ -355,6 +364,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mTermuxService != null) {
             // Do not leave service and session clients with references to activity.
             mTermuxService.unsetTermuxTerminalSessionClient();
+            TermuxMcpManager.getInstance().detachActivity(this);
             mTermuxService = null;
         }
 
@@ -427,6 +437,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         // Update the {@link TerminalSession} and {@link TerminalEmulator} clients.
         mTermuxService.setTermuxTerminalSessionClient(mTermuxTerminalSessionActivityClient);
+        TermuxMcpManager.getInstance().attach(mTermuxService, this);
     }
 
     @Override
@@ -579,6 +590,81 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
                 R.string.action_new_session_failsafe, text -> mTermuxTerminalSessionActivityClient.addNewSession(true, text),
                 -1, null, null);
             return true;
+        });
+    }
+
+
+    private TermuxMcpManager.StateListener mMcpStateListener;
+
+    private void setMcpPanelView() {
+        final EditText tokenInput = findViewById(R.id.mcp_ngrok_token_input);
+        final Button toggleBtn = findViewById(R.id.mcp_toggle_button);
+        final TextView statusText = findViewById(R.id.mcp_status_text);
+        final TextView urlButton = findViewById(R.id.mcp_url_button);
+        if (tokenInput == null || toggleBtn == null || statusText == null || urlButton == null) return;
+
+        final TermuxMcpManager mgr = TermuxMcpManager.getInstance();
+        String savedToken = mgr.getSavedNgrokToken(this);
+        if (savedToken != null && !savedToken.isEmpty()) {
+            tokenInput.setText(savedToken);
+        }
+
+        mMcpStateListener = (state, statusMsg, mcpUrl) -> runOnUiThread(() -> {
+            statusText.setText(statusMsg);
+            if (state == TermuxMcpManager.State.RUNNING) {
+                statusText.setTextColor(0xFF2E7D32);
+                toggleBtn.setText("STOP");
+                toggleBtn.setEnabled(true);
+                tokenInput.setEnabled(false);
+                if (mcpUrl != null && !mcpUrl.isEmpty()) {
+                    urlButton.setText("📋 " + mcpUrl);
+                    urlButton.setVisibility(View.VISIBLE);
+                }
+            } else if (state == TermuxMcpManager.State.STARTING) {
+                statusText.setTextColor(0xFFF57C00);
+                toggleBtn.setText("...");
+                toggleBtn.setEnabled(false);
+                tokenInput.setEnabled(false);
+                urlButton.setVisibility(View.GONE);
+            } else if (state == TermuxMcpManager.State.ERROR) {
+                statusText.setTextColor(0xFFC62828);
+                toggleBtn.setText("START");
+                toggleBtn.setEnabled(true);
+                tokenInput.setEnabled(true);
+                urlButton.setVisibility(View.GONE);
+            } else {
+                statusText.setTextColor(0xFF888888);
+                toggleBtn.setText("START");
+                toggleBtn.setEnabled(true);
+                tokenInput.setEnabled(true);
+                urlButton.setVisibility(View.GONE);
+            }
+        });
+
+        mgr.setStateListener(mMcpStateListener);
+
+        toggleBtn.setOnClickListener(v -> {
+            if (mgr.isRunningOrStarting()) {
+                mgr.stop();
+            } else {
+                String token = tokenInput.getText() != null ? tokenInput.getText().toString().trim() : "";
+                if (token.isEmpty()) {
+                    Toast.makeText(this, "Вставьте ngrok authtoken", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                mgr.start(getApplicationContext(), token);
+            }
+        });
+
+        urlButton.setOnClickListener(v -> {
+            String url = mgr.getMcpUrl();
+            if (url != null && !url.isEmpty()) {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Termux MCP URL", url));
+                    Toast.makeText(this, "MCP ссылка скопирована!", Toast.LENGTH_SHORT).show();
+                }
+            }
         });
     }
 
