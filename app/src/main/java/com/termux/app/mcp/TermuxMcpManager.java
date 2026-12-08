@@ -11,16 +11,21 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 public class TermuxMcpManager {
@@ -37,6 +42,7 @@ public class TermuxMcpManager {
     private static final String KEY_NGROK_TOKEN = "ngrok_authtoken";
     private static final String KEY_MCP_SECRET = "mcp_secret";
     private static final int LOCAL_MCP_PORT = 18765;
+    private static final Pattern NGROK_URL_PATTERN = Pattern.compile("url=(https://[^\\s]+)");
 
     private static final TermuxMcpManager INSTANCE = new TermuxMcpManager();
 
@@ -127,54 +133,66 @@ public class TermuxMcpManager {
     public synchronized void start(final Context appCtx, final String ngrokToken) {
         if (state == State.STARTING || state == State.RUNNING) return;
 
+        final String cleanToken = ngrokToken.replace("\n", "").replace("\r", "").trim();
         SharedPreferences prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        prefs.edit().putString(KEY_NGROK_TOKEN, ngrokToken).apply();
+        prefs.edit().putString(KEY_NGROK_TOKEN, cleanToken).apply();
         final String secret = getOrCreateSecret(appCtx);
 
         updateState(State.STARTING, "INIT...", null);
 
         startThread = new Thread(() -> {
             try {
-                // 1. Start local MCP HTTP server
                 httpServer = new TermuxMcpHttpServer(LOCAL_MCP_PORT, secret);
                 httpServer.start();
 
-                // 2. Ensure ngrok binary exists
                 updateState(State.STARTING, "NGROK...", null);
                 File ngrokBin = ensureNgrokBinary(appCtx);
 
-                // 3. Write ngrok config file
                 File ngrokDir = new File(appCtx.getFilesDir(), "ngrok");
                 if (!ngrokDir.exists()) ngrokDir.mkdirs();
                 File configFile = new File(ngrokDir, "ngrok.yml");
-                String yaml = "version: \"2\"\nauthtoken: " + ngrokToken.replace("\n", "").replace("\r", "") + "\n";
+                String yaml = "version: \"2\"\n"
+                    + "authtoken: " + cleanToken + "\n"
+                    + "crl_noverify: true\n"
+                    + "dns_resolver_ips:\n"
+                    + "  - 1.1.1.1\n"
+                    + "  - 8.8.8.8\n"
+                    + "  - 8.8.4.4\n"
+                    + "  - 1.0.0.1\n"
+                    + "web_addr: 127.0.0.1:4040\n";
                 try (FileOutputStream fos = new FileOutputStream(configFile)) {
                     fos.write(yaml.getBytes(StandardCharsets.UTF_8));
                 }
 
-                // 4. Launch ngrok process
                 updateState(State.STARTING, "TUNNEL...", null);
                 ProcessBuilder pb = new ProcessBuilder(
                     ngrokBin.getAbsolutePath(),
                     "http",
                     "127.0.0.1:" + LOCAL_MCP_PORT,
                     "--config", configFile.getAbsolutePath(),
-                    "--log", "stdout"
+                    "--log", "stdout",
+                    "--log-format", "logfmt"
                 );
                 pb.directory(ngrokDir);
+                pb.environment().put("HOME", ngrokDir.getAbsolutePath());
+                pb.environment().put("TMPDIR", ngrokDir.getAbsolutePath());
                 pb.redirectErrorStream(true);
                 ngrokProcess = pb.start();
 
-                // Drain ngrok stdout so process never blocks
                 final Process p = ngrokProcess;
-                final StringBuilder ngrokLog = new StringBuilder();
+                final AtomicReference<String> stdoutUrl = new AtomicReference<>(null);
+                final AtomicReference<String> lastErr = new AtomicReference<>(null);
                 Thread logDrainer = new Thread(() -> {
-                    try (InputStream is = p.getInputStream()) {
-                        byte[] buf = new byte[1024];
-                        int n;
-                        while ((n = is.read(buf)) != -1) {
-                            if (ngrokLog.length() < 4096) {
-                                ngrokLog.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                    try (BufferedReader br = new BufferedReader(
+                            new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) {
+                            Matcher m = NGROK_URL_PATTERN.matcher(line);
+                            if (m.find()) {
+                                stdoutUrl.compareAndSet(null, m.group(1));
+                            }
+                            if (line.contains("lvl=eror") || line.contains("ERR_NGROK_") || line.contains("err=")) {
+                                lastErr.set(line);
                             }
                         }
                     } catch (Exception ignored) {}
@@ -182,9 +200,12 @@ public class TermuxMcpManager {
                 logDrainer.setDaemon(true);
                 logDrainer.start();
 
-                // 5. Poll ngrok local API http://127.0.0.1:4040/api/tunnels
-                String publicUrl = pollNgrokPublicUrl(30000);
+                String publicUrl = pollNgrokPublicUrl(p, stdoutUrl, lastErr, 35000);
                 if (publicUrl == null) {
+                    String errLine = lastErr.get();
+                    if (errLine != null && !errLine.isEmpty()) {
+                        throw new IOException(extractShortError(errLine));
+                    }
                     throw new IOException("ngrok tunnel timeout");
                 }
                 if (publicUrl.endsWith("/")) {
@@ -195,12 +216,25 @@ public class TermuxMcpManager {
             } catch (Exception e) {
                 stopInternal();
                 String msg = e.getMessage() != null ? e.getMessage() : "Error";
-                if (msg.length() > 28) msg = msg.substring(0, 28);
+                if (msg.length() > 36) msg = msg.substring(0, 36);
                 updateState(State.ERROR, "ERR: " + msg, null);
             }
         }, "TermuxMcpStarter");
         startThread.setDaemon(true);
         startThread.start();
+    }
+
+    private static String extractShortError(String line) {
+        int errIdx = line.indexOf("ERR_NGROK_");
+        if (errIdx >= 0) {
+            return line.substring(errIdx, Math.min(line.length(), errIdx + 32));
+        }
+        int mIdx = line.indexOf("err=\"");
+        if (mIdx >= 0) {
+            int end = line.indexOf('"', mIdx + 5);
+            if (end > mIdx + 5) return line.substring(mIdx + 5, end);
+        }
+        return line;
     }
 
     public synchronized void stop() {
@@ -341,9 +375,24 @@ public class TermuxMcpManager {
         return val;
     }
 
-    private String pollNgrokPublicUrl(long timeoutMs) throws InterruptedException {
+    private String pollNgrokPublicUrl(Process proc, AtomicReference<String> stdoutUrl,
+                                      AtomicReference<String> lastErr, long timeoutMs) throws InterruptedException, IOException {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline && state == State.STARTING) {
+            String fromLog = stdoutUrl.get();
+            if (fromLog != null && fromLog.startsWith("https://")) {
+                return fromLog;
+            }
+            try {
+                int code = proc.exitValue();
+                String errLine = lastErr.get();
+                if (errLine != null && !errLine.isEmpty()) {
+                    throw new IOException(extractShortError(errLine));
+                }
+                throw new IOException("ngrok exited (" + code + ")");
+            } catch (IllegalThreadStateException stillRunning) {
+                // expected while running
+            }
             try {
                 HttpURLConnection conn = (HttpURLConnection) new URL("http://127.0.0.1:4040/api/tunnels").openConnection();
                 conn.setConnectTimeout(1500);
