@@ -46,22 +46,26 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          cat << 'NOTES_EOF' > release-notes.md
+          Termux fork with built-in Streamable HTTP MCP server and one-tap ngrok tunnel right above **NEW SESSION** in the left drawer.
+
+          ### How to use
+          1. Install `termux-mcp-arm64-v8a.apk` (or `termux-mcp-universal.apk`). If official Termux is installed with a different signature, uninstall it first.
+          2. Open the left drawer -> above **NEW SESSION**, paste your ngrok authtoken and tap **START**.
+          3. Wait a few seconds for ngrok to initialize, then tap the blue MCP link to copy it in one tap and connect it to Gemini.
+
+          ### Exposed MCP Tools
+          - `list_sessions` — list open Termux terminal sessions
+          - `read_terminal` — read screen & scrollback of any session (including active SSH)
+          - `send_command` — type & run commands in any interactive session
+          - `send_keys` — send CTRL_C, CTRL_D, TAB, ESC, arrows, etc.
+          - `exec_shell` — run commands directly in Termux bash with structured stdout/stderr/exit_code
+          - `new_session` / `close_session` — manage terminal sessions
+          NOTES_EOF
+
           TAG="v1.0.0-mcp"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-apks/termux-mcp-arm64-v8a.apk release-apks/termux-mcp-universal.apk --clobber
           else
-            gh release create "$TAG"               release-apks/termux-mcp-arm64-v8a.apk               release-apks/termux-mcp-universal.apk               --title "Termux MCP v1.0.0 (ngrok Streamable HTTP)"               --notes "Termux fork with built-in MCP server and one-tap ngrok tunnel right above NEW SESSION in the left drawer.
-
-### How to use
-1. Install \`termux-mcp-arm64-v8a.apk\` (or \`termux-mcp-universal.apk\`). If official Termux is installed with a different signature, uninstall it first.
-2. Open the left drawer -> above **NEW SESSION**, paste your ngrok authtoken and tap **START**.
-3. Wait a few seconds for ngrok to initialize, then tap the blue MCP link to copy it in one tap and add it as a custom MCP server in Gemini.
-
-### Exposed MCP Tools
-- \`list_sessions\` — list open Termux terminal sessions
-- \`read_terminal\` — read screen & scrollback of any session (including active SSH)
-- \`send_command\` — type & run commands in any interactive session
-- \`send_keys\` — send CTRL_C, CTRL_D, TAB, ESC, arrows, etc.
-- \`exec_shell\` — run commands directly in Termux bash with structured stdout/stderr/exit_code
-- \`new_session\` / \`close_session\` — manage terminal sessions"
+            gh release create "$TAG"               release-apks/termux-mcp-arm64-v8a.apk               release-apks/termux-mcp-universal.apk               --title "Termux MCP v1.0.0 (ngrok Streamable HTTP)"               --notes-file release-notes.md
           fi
