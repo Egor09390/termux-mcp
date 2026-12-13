@@ -22,6 +22,7 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '17'
+          cache: 'gradle'
 
       - name: Build Debug APKs (apt-android-7)
         shell: bash
@@ -35,7 +36,17 @@ jobs:
           export TERMUX_PACKAGE_VARIANT="apt-android-7"
 
           chmod +x ./gradlew
-          ./gradlew assembleDebug
+          for attempt in 1 2 3; do
+            echo "=== Gradle build attempt $attempt ==="
+            if ./gradlew assembleDebug --no-daemon; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "Transient error (e.g. Maven 429), retrying in 15s..."
+            sleep 15
+          done
 
           mkdir -p release-apks
           cp ./app/build/outputs/apk/debug/*_arm64-v8a.apk release-apks/termux-mcp-arm64-v8a.apk
@@ -47,21 +58,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cat << 'NOTES_EOF' > release-notes.md
-          Termux fork with built-in Streamable HTTP MCP server and one-tap ngrok tunnel right above **NEW SESSION** in the left drawer.
+          Unified Termux fork merging **copy-keys-14** UX + built-in **Streamable HTTP MCP server (ngrok)** right above **NEW SESSION**.
 
-          ### Fixed in v1.0.2-mcp (Gemini MCP compatibility)
-          - Added full `Transfer-Encoding: chunked` and `Expect: 100-continue` support on POST requests (fixes Gemini MCP validation error).
-          - Implemented spec-compliant Streamable HTTP responses (`405 Method Not Allowed` on GET, `204` on DELETE, dynamic `protocolVersion` negotiation, JSON-RPC batching).
-          - Added `resources/list` and `prompts/list` handlers.
+          ### Included from copy-keys-14
+          - Bottom bar with **`CTRL`**, **`COPY`** (copy last output), **`FULL`** (copy full transcript with chunked queue), and swipe-up **`TXT`** (save full transcript to `Downloads/`).
+          - Clean numbered session drawer (`1`, `2`, ...) with per-session **trash/delete icon** and full-width **`NEW SESSION`** button.
 
-          ### How to use
-          1. Install `termux-mcp-arm64-v8a.apk` right over v1.0.1-mcp.
-          2. Open the left drawer -> tap **START**, tap the blue MCP link to copy, and paste it into Gemini.
+          ### Included MCP + ngrok features
+          - Built-in Streamable HTTP MCP server (`Transfer-Encoding: chunked`, `Expect: 100-continue`, dynamic `protocolVersion`, `405` on `GET`, `204` on `DELETE`) compatible with Gemini.
+          - One-tap ngrok tunnel init right above **NEW SESSION** with Android DNS fix (`dns_resolver_ips: 1.1.1.1 / 8.8.8.8` + `crl_noverify: true`) and one-tap URL copy.
+          - Full terminal control tools: `list_sessions`, `read_terminal`, `send_command`, `send_keys`, `exec_shell`, `new_session`, `close_session`.
           NOTES_EOF
 
-          TAG="v1.0.2-mcp"
+          TAG="v2.0.0-mcp"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-apks/termux-mcp-arm64-v8a.apk release-apks/termux-mcp-universal.apk --clobber
           else
-            gh release create "$TAG"               release-apks/termux-mcp-arm64-v8a.apk               release-apks/termux-mcp-universal.apk               --title "Termux MCP v1.0.2 (Gemini MCP Streamable HTTP fix)"               --notes-file release-notes.md
+            gh release create "$TAG"               release-apks/termux-mcp-arm64-v8a.apk               release-apks/termux-mcp-universal.apk               --title "Termux MCP v2.0.0 (copy-keys-14 + Gemini MCP)"               --notes-file release-notes.md
           fi
