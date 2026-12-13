@@ -80,6 +80,9 @@ public class TermuxMcpHttpServer {
             String method = parts[0].trim().toUpperCase(Locale.US);
             String rawPath = parts[1].trim();
             String path = rawPath.contains("?") ? rawPath.substring(0, rawPath.indexOf('?')) : rawPath;
+            if (path.length() > 1 && path.endsWith("/")) {
+                path = path.substring(0, path.length() - 1);
+            }
 
             Map<String, String> headers = new HashMap<>();
             String line;
@@ -91,57 +94,84 @@ public class TermuxMcpHttpServer {
                 }
             }
 
+            // Handle Expect: 100-continue if sent by HTTP/1.1 clients
+            String expect = headers.get("expect");
+            if (expect != null && expect.toLowerCase(Locale.US).contains("100-continue")) {
+                out.write("HTTP/1.1 100 Continue\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+
             if ("OPTIONS".equals(method)) {
-                sendResponse(out, 204, "No Content", "text/plain", "", null);
+                sendResponse(out, 204, "No Content", "text/plain", "", null, "POST, DELETE, OPTIONS");
                 return;
             }
 
             if ("/health".equals(path)) {
-                sendResponse(out, 200, "OK", "application/json", "{\"status\":\"ok\",\"server\":\"termux-mcp\"}", null);
+                sendResponse(out, 200, "OK", "application/json", "{\"status\":\"ok\",\"server\":\"termux-mcp\"}", null, null);
                 return;
             }
 
             if (!isAuthorized(path, headers)) {
                 sendResponse(out, 401, "Unauthorized", "application/json",
-                    "{\"error\":\"Unauthorized\"}", null);
+                    "{\"error\":\"Unauthorized\"}", null, null);
                 return;
             }
 
+            // Per MCP Streamable HTTP spec: return 405 on GET when server does not open an unsolicited GET SSE stream
             if ("GET".equals(method)) {
-                sendResponse(out, 200, "OK", "application/json",
-                    "{\"name\":\"termux-mcp\",\"protocol\":\"mcp-streamable-http\",\"status\":\"ready\"}", null);
+                sendResponse(out, 405, "Method Not Allowed", "application/json",
+                    "{\"error\":\"Method Not Allowed\"}", null, "POST, DELETE, OPTIONS");
+                return;
+            }
+
+            if ("DELETE".equals(method)) {
+                sendResponse(out, 204, "No Content", "text/plain", "", null, null);
                 return;
             }
 
             if (!"POST".equals(method)) {
                 sendResponse(out, 405, "Method Not Allowed", "application/json",
-                    "{\"error\":\"Method not allowed\"}", null);
+                    "{\"error\":\"Method not allowed\"}", null, "POST, DELETE, OPTIONS");
                 return;
             }
 
-            int contentLength = 0;
-            if (headers.containsKey("content-length")) {
-                try {
-                    contentLength = Integer.parseInt(headers.get("content-length"));
-                } catch (NumberFormatException ignored) {}
-            }
-
-            byte[] bodyBytes = readFixedBytes(in, contentLength);
+            byte[] bodyBytes = readRequestBody(in, headers);
             String bodyStr = new String(bodyBytes, StandardCharsets.UTF_8).trim();
             if (bodyStr.isEmpty()) {
                 sendResponse(out, 400, "Bad Request", "application/json",
-                    "{\"error\":\"Empty body\"}", null);
+                    "{\"error\":\"Empty body\"}", null, null);
                 return;
             }
 
             String sessionHeader = headers.get("mcp-session-id");
+
+            if (bodyStr.startsWith("[")) {
+                JSONArray batch = new JSONArray(bodyStr);
+                JSONArray responses = new JSONArray();
+                for (int i = 0; i < batch.length(); i++) {
+                    JSONObject item = batch.getJSONObject(i);
+                    String m = item.optString("method", "");
+                    Object id = item.has("id") ? item.get("id") : null;
+                    if (id == null || m.startsWith("notifications/")) continue;
+                    if ("initialize".equals(m) && (sessionHeader == null || sessionHeader.isEmpty())) {
+                        sessionHeader = UUID.randomUUID().toString();
+                    }
+                    responses.put(handleJsonRpc(m, id, item.optJSONObject("params")));
+                }
+                if (responses.length() == 0) {
+                    sendResponse(out, 202, "Accepted", "application/json", "", sessionHeader, null);
+                } else {
+                    sendResponse(out, 200, "OK", "application/json", responses.toString(), sessionHeader, null);
+                }
+                return;
+            }
+
             JSONObject req = new JSONObject(bodyStr);
             String rpcMethod = req.optString("method", "");
             Object id = req.has("id") ? req.get("id") : null;
 
-            // Notification (no id)
             if (id == null || "notifications/initialized".equals(rpcMethod) || rpcMethod.startsWith("notifications/")) {
-                sendResponse(out, 202, "Accepted", "application/json", "", sessionHeader);
+                sendResponse(out, 202, "Accepted", "application/json", "", sessionHeader, null);
                 return;
             }
 
@@ -149,7 +179,7 @@ public class TermuxMcpHttpServer {
             if ("initialize".equals(rpcMethod) && (sessionHeader == null || sessionHeader.isEmpty())) {
                 sessionHeader = UUID.randomUUID().toString();
             }
-            sendResponse(out, 200, "OK", "application/json", rpcResp.toString(), sessionHeader);
+            sendResponse(out, 200, "OK", "application/json", rpcResp.toString(), sessionHeader, null);
         } catch (Exception e) {
             try {
                 OutputStream out = socket.getOutputStream();
@@ -157,7 +187,7 @@ public class TermuxMcpHttpServer {
                     .put("jsonrpc", "2.0")
                     .put("id", JSONObject.NULL)
                     .put("error", new JSONObject().put("code", -32603).put("message", String.valueOf(e.getMessage())));
-                sendResponse(out, 500, "Internal Server Error", "application/json", err.toString(), null);
+                sendResponse(out, 500, "Internal Server Error", "application/json", err.toString(), null, null);
             } catch (Exception ignored) {}
         } finally {
             try { socket.close(); } catch (IOException ignored) {}
@@ -180,15 +210,23 @@ public class TermuxMcpHttpServer {
 
         try {
             if ("initialize".equals(method)) {
+                String clientVersion = params != null ? params.optString("protocolVersion", "2025-03-26") : "2025-03-26";
+                if (clientVersion == null || clientVersion.trim().isEmpty()) {
+                    clientVersion = "2025-03-26";
+                }
                 JSONObject result = new JSONObject();
-                result.put("protocolVersion", "2024-11-05");
+                result.put("protocolVersion", clientVersion);
                 result.put("capabilities", new JSONObject().put("tools", new JSONObject().put("listChanged", false)));
-                result.put("serverInfo", new JSONObject().put("name", "termux-mcp").put("version", "1.0.0"));
+                result.put("serverInfo", new JSONObject().put("name", "termux-mcp").put("version", "1.0.2"));
                 resp.put("result", result);
             } else if ("ping".equals(method)) {
                 resp.put("result", new JSONObject());
             } else if ("tools/list".equals(method)) {
                 resp.put("result", new JSONObject().put("tools", TermuxMcpTools.buildToolsList()));
+            } else if ("resources/list".equals(method)) {
+                resp.put("result", new JSONObject().put("resources", new JSONArray()));
+            } else if ("prompts/list".equals(method)) {
+                resp.put("result", new JSONObject().put("prompts", new JSONArray()));
             } else if ("tools/call".equals(method)) {
                 String toolName = params != null ? params.optString("name", "") : "";
                 JSONObject toolArgs = params != null ? params.optJSONObject("arguments") : new JSONObject();
@@ -209,6 +247,50 @@ public class TermuxMcpHttpServer {
             resp.put("error", new JSONObject().put("code", -32603).put("message", String.valueOf(e.getMessage())));
         }
         return resp;
+    }
+
+    private static byte[] readRequestBody(InputStream in, Map<String, String> headers) throws IOException {
+        String te = headers.get("transfer-encoding");
+        if (te != null && te.toLowerCase(Locale.US).contains("chunked")) {
+            return readChunkedBody(in);
+        }
+        int contentLength = 0;
+        if (headers.containsKey("content-length")) {
+            try {
+                contentLength = Integer.parseInt(headers.get("content-length"));
+            } catch (NumberFormatException ignored) {}
+        }
+        return readFixedBytes(in, contentLength);
+    }
+
+    private static byte[] readChunkedBody(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        while (true) {
+            String sizeLine = readLine(in);
+            if (sizeLine == null) break;
+            int semi = sizeLine.indexOf(';');
+            if (semi >= 0) sizeLine = sizeLine.substring(0, semi);
+            sizeLine = sizeLine.trim();
+            if (sizeLine.isEmpty()) continue;
+            int chunkSize;
+            try {
+                chunkSize = Integer.parseInt(sizeLine, 16);
+            } catch (NumberFormatException e) {
+                break;
+            }
+            if (chunkSize == 0) {
+                // Consume trailing headers / final CRLF
+                while (true) {
+                    String trailer = readLine(in);
+                    if (trailer == null || trailer.isEmpty()) break;
+                }
+                break;
+            }
+            byte[] chunk = readFixedBytes(in, chunkSize);
+            out.write(chunk);
+            readLine(in); // consume CRLF after chunk
+        }
+        return out.toByteArray();
     }
 
     private static String readLine(InputStream in) throws IOException {
@@ -238,15 +320,19 @@ public class TermuxMcpHttpServer {
     }
 
     private static void sendResponse(OutputStream out, int code, String status, String contentType,
-                                     String body, String sessionId) throws IOException {
+                                     String body, String sessionId, String allowHeader) throws IOException {
         byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
         StringBuilder sb = new StringBuilder();
         sb.append("HTTP/1.1 ").append(code).append(" ").append(status).append("\r\n");
         sb.append("Content-Type: ").append(contentType).append("; charset=utf-8\r\n");
         sb.append("Content-Length: ").append(bodyBytes.length).append("\r\n");
         sb.append("Access-Control-Allow-Origin: *\r\n");
-        sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-        sb.append("Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id, ngrok-skip-browser-warning\r\n");
+        sb.append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
+        sb.append("Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, ngrok-skip-browser-warning\r\n");
+        sb.append("Access-Control-Expose-Headers: Mcp-Session-Id\r\n");
+        if (allowHeader != null && !allowHeader.isEmpty()) {
+            sb.append("Allow: ").append(allowHeader).append("\r\n");
+        }
         if (sessionId != null && !sessionId.isEmpty()) {
             sb.append("Mcp-Session-Id: ").append(sessionId).append("\r\n");
         }
